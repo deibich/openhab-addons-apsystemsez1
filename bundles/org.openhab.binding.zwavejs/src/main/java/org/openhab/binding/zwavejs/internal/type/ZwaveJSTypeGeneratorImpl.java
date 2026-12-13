@@ -16,6 +16,7 @@ import static org.openhab.binding.zwavejs.internal.BindingConstants.*;
 import static org.openhab.binding.zwavejs.internal.CommandClassConstants.COMMAND_CLASS_ALARM;
 import static org.openhab.binding.zwavejs.internal.CommandClassConstants.COMMAND_CLASS_DOOR_LOCK;
 import static org.openhab.binding.zwavejs.internal.CommandClassConstants.COMMAND_CLASS_SWITCH_COLOR;
+import static org.openhab.binding.zwavejs.internal.CommandClassConstants.COMMAND_CLASS_THERMOSTAT_MODE;
 
 import java.net.URI;
 import java.security.MessageDigest;
@@ -23,6 +24,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Collectors;
@@ -126,6 +128,10 @@ public class ZwaveJSTypeGeneratorImpl implements ZwaveJSTypeGenerator {
         URI uri = URI.create("thing:" + thingUID);
 
         for (Value value : node.values) {
+            if (value.commandClass == COMMAND_CLASS_THERMOSTAT_MODE && "manufacturerData".equals(value.property)) {
+                // This payload requires manufacturer-specific interpretation.
+                continue;
+            }
             if (!configurationAsChannels && CONFIGURATION_COMMAND_CLASSES.contains(value.commandClass)) {
                 ConfigMetadata metadata = new ConfigMetadata(node.nodeId, value);
                 configDescriptions.add(createConfigDescription(metadata));
@@ -163,6 +169,18 @@ public class ZwaveJSTypeGeneratorImpl implements ZwaveJSTypeGenerator {
 
         // cross link the ColorCapability dimmer channels to Dimmer type channels withing the same endpoint
         mapDimmerChannelsToColorCapabilities(result);
+        result.colorCapabilities.values().forEach(cap -> {
+            boolean hasWritableColorChannel = cap.colorChannels.stream().filter(c -> !c.getId().contains(HEX))
+                    .map(c -> Objects.requireNonNull(result.channels.get(c.getId())))
+                    .anyMatch(c -> c.getConfiguration().get(CONFIG_CHANNEL_WRITE_PROPERTY_STR) != null);
+            if (hasWritableColorChannel) {
+                if (cap.dimmerChannel instanceof ChannelUID dimmerChannel) {
+                    result.channels.computeIfPresent(dimmerChannel.getId(), (id, channel) -> markAdvanced(channel));
+                }
+                cap.colorChannels.stream().filter(c -> c.getId().contains(HEX)).forEach(
+                        c -> result.channels.computeIfPresent(c.getId(), (id, channel) -> markAdvanced(channel)));
+            }
+        });
 
         // add a color temperature channel if necessary
         addColorTemperatureChannel(thingUID, node, result);
@@ -353,6 +371,11 @@ public class ZwaveJSTypeGeneratorImpl implements ZwaveJSTypeGenerator {
         ChannelBuilder builder = ChannelBuilder.create(channelUID, itemType).withLabel(label)
                 .withConfiguration(channelConfiguration).withType(channelTypeUID);
 
+        String description = details.description;
+        if (description != null) {
+            builder.withDescription(description);
+        }
+
         if (details.writable) {
             builder.withAcceptedItemType(channelType.getItemType());
         }
@@ -512,8 +535,8 @@ public class ZwaveJSTypeGeneratorImpl implements ZwaveJSTypeGenerator {
                 || keyWords.isEmpty()) {
             return false;
         }
-        String labelLower = label != null ? label.toLowerCase() : "";
-        String descLower = description != null ? description.toLowerCase() : "";
+        String labelLower = label != null ? label.toLowerCase(Locale.ROOT) : "";
+        String descLower = description != null ? description.toLowerCase(Locale.ROOT) : "";
         return keyWords.stream().map(String::toLowerCase)
                 .anyMatch(kw -> labelLower.contains(kw) || descLower.contains(kw)
                         || labelLower.endsWith(kw.stripTrailing()) || descLower.endsWith(kw.stripTrailing())
@@ -855,7 +878,7 @@ public class ZwaveJSTypeGeneratorImpl implements ZwaveJSTypeGenerator {
                                 if (upChannel[0] != null && downChannel[0] != null) {
                                     return;
                                 }
-                                String channelId = otherChannel.getUID().getId().toLowerCase();
+                                String channelId = otherChannel.getUID().getId().toLowerCase(Locale.ROOT);
                                 if ((channelId.contains("-up") || channelId.contains("-open")
                                         || channelId.contains("-on"))
                                         && match(ROLLER_SHUTTER_KEYWORDS, nodeLabel, nodeDescription)) {

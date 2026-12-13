@@ -12,7 +12,7 @@
  */
 package org.openhab.binding.hue.internal.api.dto.clip2.helper;
 
-import static org.openhab.binding.hue.internal.HueBindingConstants.LIGHT_TYPES;
+import static org.openhab.binding.hue.internal.HueBindingConstants.*;
 
 import java.time.Duration;
 import java.util.Collection;
@@ -29,17 +29,17 @@ import org.openhab.binding.hue.internal.api.dto.clip2.ColorTemperature;
 import org.openhab.binding.hue.internal.api.dto.clip2.ColorXy;
 import org.openhab.binding.hue.internal.api.dto.clip2.Dimming;
 import org.openhab.binding.hue.internal.api.dto.clip2.Effects;
+import org.openhab.binding.hue.internal.api.dto.clip2.Gradient;
 import org.openhab.binding.hue.internal.api.dto.clip2.MetaData;
 import org.openhab.binding.hue.internal.api.dto.clip2.MirekSchema;
 import org.openhab.binding.hue.internal.api.dto.clip2.OnState;
+import org.openhab.binding.hue.internal.api.dto.clip2.PairXy;
 import org.openhab.binding.hue.internal.api.dto.clip2.Resource;
 import org.openhab.binding.hue.internal.api.dto.clip2.TimedEffects;
 import org.openhab.binding.hue.internal.api.dto.clip2.enums.ActionType;
 import org.openhab.binding.hue.internal.api.dto.clip2.enums.EffectType;
-import org.openhab.binding.hue.internal.exceptions.CriticalFieldMissingException;
 import org.openhab.core.library.types.DecimalType;
 import org.openhab.core.library.types.HSBType;
-import org.openhab.core.library.types.OnOffType;
 import org.openhab.core.library.types.PercentType;
 import org.openhab.core.library.types.QuantityType;
 import org.openhab.core.library.types.StringType;
@@ -162,6 +162,45 @@ public class Setters {
             target.setColorXy((Objects.nonNull(color) ? color : new ColorXy()).setXY(ColorUtil.hsbToXY(hsb, gamut)));
         }
         return target;
+    }
+
+    /**
+     * Setter for a gradient point color xy field:
+     * Use the given command value to set the target resource DTO value based on the attributes of the source resource
+     * (if any). Use the HS parts of the HSB value to set the value of the 'ColorXy' JSON element, and ignore the 'B'
+     * part.
+     *
+     * @param target the target resource.
+     * @param command the new state command should be an HSBType with the new color XY value.
+     * @param cache another (cached) resource containing the color Gamut and the Gradient.
+     * @return the target resource or null if the command cannot be applied.
+     */
+    public static @Nullable Resource setGradientPointColorXy(Resource target, Command command, int index,
+            @Nullable Resource cache) {
+        if (command instanceof HSBType hsb && cache != null && cache.getGradient() instanceof Gradient cacheGradient) {
+            HSBType hsb2 = new HSBType(hsb.getHue(), hsb.getSaturation(), PercentType.HUNDRED);
+            Gamut gamut = cache.getGamut();
+            gamut = Objects.nonNull(gamut) ? gamut : ColorUtil.DEFAULT_GAMUT;
+            int capable = cacheGradient.getPointsCapable();
+            if (capable > 0 && index >= capable) {
+                return null; // beyond light capability
+            }
+            Gradient copy;
+            try {
+                copy = cacheGradient.copy();
+            } catch (IllegalStateException e) {
+                copy = new Gradient(); // invalid cached point: repair by sending a full set
+            }
+            try {
+                int capacity = capable > 0 ? capable : Gradient.MAX_POINTS;
+                PairXy point = new PairXy().setXY(ColorUtil.hsbToXY(hsb2, gamut));
+                target.setGradient(copy.setPointXy(index, point, capacity));
+            } catch (IndexOutOfBoundsException | IllegalStateException e) {
+                return null; // beyond light capability
+            }
+            return target;
+        }
+        return null;
     }
 
     /**
@@ -302,6 +341,25 @@ public class Setters {
                 targetTimedEffects.setDuration(duration);
             }
         }
+
+        // gradient
+        Gradient targetGradient = target.getGradient();
+        Gradient sourceGradient = source.getGradient();
+        if (Objects.nonNull(sourceGradient)) {
+            if (Objects.isNull(targetGradient)) {
+                Gradient newGradient;
+                try {
+                    newGradient = sourceGradient.copy();
+                } catch (IllegalStateException e) {
+                    newGradient = new Gradient(); // invalid cached point: take over capacity only
+                }
+                newGradient.takeOverMissingFields(sourceGradient);
+                target.setGradient(newGradient);
+            } else {
+                targetGradient.takeOverMissingFields(sourceGradient);
+            }
+        }
+
         return target;
     }
 
@@ -346,6 +404,11 @@ public class Setters {
                 indexedResource.setColorXy(colorXy);
                 resource.setColorXy(null);
             }
+            Gradient gradient = resource.getGradient();
+            if (gradient != null) {
+                indexedResource.setGradient(gradient);
+                resource.setGradient(null);
+            }
 
             if (!resource.hasAnyRelevantField()) {
                 iterator.remove();
@@ -353,31 +416,6 @@ public class Setters {
         }
 
         return resources;
-    }
-
-    /**
-     * Create an OnOffType command based on the given brightness (absolute) or brightness delta (relative to cached
-     * value). The purpose is to send a "hard" ON if the lamp is definitely ON and a hard "OFF" if it is definitely OFF,
-     * and thus avoiding sending "soft off" commands to the light.
-     *
-     * 
-     * @param brightnessValue the target brightness or the delta to be added to the prior cached value.
-     * @param valueIsAbsolute true if the brightnessValue is an absolute value, false if it is a delta.
-     * @param source the cached resource to get the prior brightness from when valueIsAbsolute is false (may be null).
-     * @return the OnOffType command to be sent.
-     * @throws CriticalFieldMissingException if there is not enough data to create the command.
-     */
-    public static OnOffType getHardOnOff(Resource target, Double brightnessValue, boolean valueIsAbsolute,
-            @Nullable Resource source) throws CriticalFieldMissingException {
-        Double bri;
-        if (valueIsAbsolute) {
-            bri = brightnessValue;
-        } else if (source != null && source.getDimmingValue() instanceof Double dim) {
-            bri = dim + brightnessValue;
-        } else {
-            throw new CriticalFieldMissingException("Not enough data to create hard on/off command");
-        }
-        return OnOffType.from(bri > 0.0);
     }
 
     /**

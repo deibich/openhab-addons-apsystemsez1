@@ -12,11 +12,10 @@
  */
 package org.openhab.io.yamlcomposer.internal.processors;
 
-import java.util.function.Consumer;
-
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.io.yamlcomposer.internal.BufferedLogger;
+import org.openhab.io.yamlcomposer.internal.core.EvaluationContext;
 import org.openhab.io.yamlcomposer.internal.core.RecursiveTransformer;
 import org.openhab.io.yamlcomposer.internal.directives.ElseIfDirective;
 import org.openhab.io.yamlcomposer.internal.placeholders.ElseIfPlaceholder;
@@ -29,8 +28,8 @@ import org.openhab.io.yamlcomposer.internal.placeholders.ElseIfPlaceholder;
 @NonNullByDefault
 public class ElseIfProcessor extends AbstractConditionalProcessor implements PlaceholderProcessor<ElseIfPlaceholder> {
 
-    public ElseIfProcessor(Consumer<String> envVarCallback, BufferedLogger logger) {
-        super(logger, envVarCallback);
+    public ElseIfProcessor(BufferedLogger logger) {
+        super(logger);
     }
 
     @Override
@@ -39,12 +38,13 @@ public class ElseIfProcessor extends AbstractConditionalProcessor implements Pla
     }
 
     @Override
-    public @Nullable Object process(ElseIfPlaceholder elseIfPlaceholder, RecursiveTransformer recursiveTransformer) {
+    public @Nullable Object process(ElseIfPlaceholder elseIfPlaceholder, RecursiveTransformer recursiveTransformer,
+            EvaluationContext context) {
         Object value = elseIfPlaceholder.value();
 
         @Nullable
         Boolean simpleSyntaxResult = processSimpleSyntax(value, elseIfPlaceholder.sourceLocation(),
-                recursiveTransformer);
+                recursiveTransformer, context);
         if (simpleSyntaxResult != null) {
             return new ElseIfDirective(elseIfPlaceholder.tag(), simpleSyntaxResult, elseIfPlaceholder.sourceLocation());
         }

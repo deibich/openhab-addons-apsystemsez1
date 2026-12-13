@@ -12,6 +12,7 @@
  */
 package org.openhab.binding.amazonechocontrol.internal.handler;
 
+import static org.eclipse.jetty.http.HttpStatus.NOT_FOUND_404;
 import static org.eclipse.jetty.util.StringUtil.isNotBlank;
 import static org.openhab.binding.amazonechocontrol.internal.AmazonEchoControlBindingConstants.*;
 import static org.openhab.binding.amazonechocontrol.internal.dto.push.PushAudioPlayerStateTO.AudioPlayerState.*;
@@ -79,7 +80,6 @@ import org.openhab.core.thing.Bridge;
 import org.openhab.core.thing.ChannelUID;
 import org.openhab.core.thing.Thing;
 import org.openhab.core.thing.ThingStatus;
-import org.openhab.core.thing.ThingStatusDetail;
 import org.openhab.core.thing.ThingUID;
 import org.openhab.core.thing.binding.BaseThingHandler;
 import org.openhab.core.types.Command;
@@ -105,6 +105,8 @@ import com.google.gson.JsonSyntaxException;
 public class EchoHandler extends BaseThingHandler {
     private static final Set<String> NOTIFICATION_CHANNELS = Set.of(CHANNEL_NEXT_ALARM, CHANNEL_NEXT_MUSIC_ALARM,
             CHANNEL_NEXT_REMINDER, CHANNEL_NEXT_TIMER);
+    private static final String UNSUPPORTED_PROVIDER = "UnsupportedProviderException";
+    private static final String NOW_PLAYING_MODEL = "coral.model.nowplaying";
 
     private final Logger logger = LoggerFactory.getLogger(EchoHandler.class);
     private final Gson gson;
@@ -150,12 +152,12 @@ public class EchoHandler extends BaseThingHandler {
 
     @Override
     public void initialize() {
-        if (this.getBridge() instanceof Bridge bridge && bridge.getHandler() instanceof AccountHandler handler) {
-            account = handler;
-            updateStatus(ThingStatus.UNKNOWN);
-        } else {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.BRIDGE_UNINITIALIZED, "Bridge handler not found.");
+        if (!(this.getBridge() instanceof Bridge bridge && bridge.getHandler() instanceof AccountHandler handler)) {
+            logger.debug("Bridge unavailable while initializing Thing: {}", thing.getUID());
+            return;
         }
+        account = handler;
+        updateStatus(ThingStatus.UNKNOWN);
 
         handlerStartTimestamp = System.currentTimeMillis();
         lastCustomerHistoryRecordTimestamp = 0;
@@ -168,12 +170,16 @@ public class EchoHandler extends BaseThingHandler {
 
         this.device = device;
         this.capabilities = device.capabilities;
-        if (!device.online) {
+        if (!device.online && !amazonAlwaysReportsOffline(device)) {
             updateStatus(ThingStatus.OFFLINE);
             return false;
         }
         updateStatus(ThingStatus.ONLINE);
         return true;
+    }
+
+    private static boolean amazonAlwaysReportsOffline(DeviceTO device) {
+        return DEVICE_FAMILY_THIRD_PARTY_AVS_MEDIA_DISPLAY.equals(device.deviceFamily);
     }
 
     @Override
@@ -618,10 +624,35 @@ public class EchoHandler extends BaseThingHandler {
                 this.updateStateJob = scheduler.schedule(doRefresh, waitForUpdate, TimeUnit.MILLISECONDS);
             }
         } catch (ConnectionException e) {
-            logger.warn("Failed to handle command '{}' to '{}': {}", command, channelUID, e.getMessage(), e);
+            logCommandFailure(command, channelUID, e);
         } catch (RuntimeException e) {
             logger.warn("RuntimeException in handle command for channel '{}': {}", channelUID, e.getMessage(), e);
         }
+    }
+
+    private void logCommandFailure(Command command, ChannelUID channelUID, ConnectionException e) {
+        if (isCommandToIdlePlayer(e)) {
+            logger.debug("Nothing is playing through Amazon on '{}', command '{}' had no effect: {}", channelUID,
+                    command, e.getMessage());
+        } else if (logger.isDebugEnabled()) {
+            logger.debug("Failed to handle command '{}' to '{}' (device family {}): {}", command, channelUID,
+                    deviceFamily(), e.getMessage(), e);
+        } else {
+            logger.warn("Failed to handle command '{}' to '{}' (device family {}): {}", command, channelUID,
+                    deviceFamily(), e.getMessage());
+        }
+    }
+
+    static boolean isCommandToIdlePlayer(ConnectionException e) {
+        String errorType = e.getAmazonErrorType();
+        return e.getHttpStatus() == NOT_FOUND_404 && errorType.startsWith(UNSUPPORTED_PROVIDER)
+                && errorType.contains(NOW_PLAYING_MODEL);
+    }
+
+    private String deviceFamily() {
+        DeviceTO device = this.device;
+        String family = device == null ? null : device.deviceFamily;
+        return family == null ? "UNKNOWN" : family;
     }
 
     private boolean handleEqualizerCommands(String channelId, Command command, Connection connection, DeviceTO device) {
@@ -678,7 +709,11 @@ public class EchoHandler extends BaseThingHandler {
                 }
             }
         } catch (ConnectionException e) {
-            logger.warn("Failed to update notification state: {}", e.getMessage(), e);
+            if (logger.isDebugEnabled()) {
+                logger.debug("Failed to update notification state: {}", e.getMessage(), e);
+            } else {
+                logger.warn("Failed to update notification state: {}", e.getMessage());
+            }
         }
         if (stopCurrentNotification) {
             stopCurrentNotification();

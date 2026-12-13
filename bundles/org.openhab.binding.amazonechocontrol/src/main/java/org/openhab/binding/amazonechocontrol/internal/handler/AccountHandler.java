@@ -60,12 +60,10 @@ import org.openhab.binding.amazonechocontrol.internal.dto.push.NotifyNowPlayingU
 import org.openhab.binding.amazonechocontrol.internal.dto.push.PushCommandTO;
 import org.openhab.binding.amazonechocontrol.internal.dto.push.PushDeviceTO;
 import org.openhab.binding.amazonechocontrol.internal.dto.push.PushDopplerIdTO;
-import org.openhab.binding.amazonechocontrol.internal.dto.push.PushListItemChangeTO;
 import org.openhab.binding.amazonechocontrol.internal.dto.request.SendConversationDTO;
 import org.openhab.binding.amazonechocontrol.internal.dto.response.AccountTO;
 import org.openhab.binding.amazonechocontrol.internal.dto.response.BluetoothStateTO;
 import org.openhab.binding.amazonechocontrol.internal.dto.response.CustomerHistoryRecordTO;
-import org.openhab.binding.amazonechocontrol.internal.dto.response.ListItemTO;
 import org.openhab.binding.amazonechocontrol.internal.dto.response.MusicProviderTO;
 import org.openhab.binding.amazonechocontrol.internal.dto.response.SmartHomeTO;
 import org.openhab.binding.amazonechocontrol.internal.dto.response.WakeWordTO;
@@ -108,11 +106,13 @@ import com.google.gson.JsonSyntaxException;
 public class AccountHandler extends BaseBridgeHandler implements PushConnection.Listener {
     static final int CHECK_DATA_INTERVAL = 3600; // in seconds (always refresh every hour)
     private static final int CHECK_LOGIN_INTERVAL = 60; // in seconds (always check every minute)
+    private static final int MIN_POLLING_INTERVAL_ALEXA = 10; // in seconds, as the configuration describes it
+    private static final int MIN_POLLING_INTERVAL_SKILLS = 60; // in seconds, as the configuration describes it
 
     private final Logger logger = LoggerFactory.getLogger(AccountHandler.class);
     private final Storage<String> sessionStorage;
     private final AmazonEchoControlCommandDescriptionProvider commandDescriptionProvider;
-    private Connection connection;
+    private volatile Connection connection;
 
     private final Map<String, EchoHandler> echoHandlers = new ConcurrentHashMap<>();
     private final Set<SmartHomeDeviceHandler> smartHomeDeviceHandlers = new CopyOnWriteArraySet<>();
@@ -132,6 +132,7 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
 
     private List<EnabledFeedTO> currentFlashBriefings = List.of();
     private final Gson gson;
+    private final HttpClient httpClient;
     private int lastMessageId = 1000;
     private long nextDataRefresh = 0;
     private long nextLoginCheck = 0;
@@ -152,13 +153,14 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
 
     private AccountHandlerConfig handlerConfig = new AccountHandlerConfig();
     private final PushConnection pushConnection;
-    private boolean disposing = false;
+    private volatile boolean disposing = false;
     private @Nullable AccountTO accountInformation;
 
     public AccountHandler(Bridge bridge, Storage<String> stateStorage, Gson gson, HttpClient httpClient,
             HTTP2Client http2Client, AmazonEchoControlCommandDescriptionProvider commandDescriptionProvider) {
         super(bridge);
         this.gson = gson;
+        this.httpClient = httpClient;
         this.sessionStorage = stateStorage;
         this.pushConnection = new PushConnection(http2Client, gson, this, scheduler);
         this.commandDescriptionProvider = commandDescriptionProvider;
@@ -167,11 +169,17 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
 
     @Override
     public void initialize() {
-        disposing = false;
+        synchronized (synchronizeConnection) {
+            disposing = false;
+            if (connection.isClosed()) {
+                connection = new Connection(connection, gson, httpClient);
+            }
+        }
         activityLifecycle.incrementAndGet();
         handlerConfig = getConfig().as(AccountHandlerConfig.class);
+        connection.setUserAgent(handlerConfig.userAgent);
 
-        updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_PENDING, "Wait for login");
+        updateStatus(ThingStatus.UNKNOWN);
         updateState(CHANNEL_REFRESH_ACTIVITY, OnOffType.OFF);
 
         nextDataRefresh = 0;
@@ -179,8 +187,10 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
 
         checkDataJob = scheduler.scheduleWithFixedDelay(this::checkLoginAndData, 0, 1, TimeUnit.SECONDS);
 
-        int pollingIntervalAlexa = Math.min(handlerConfig.pollingIntervalSmartHomeAlexa, 10);
-        int pollingIntervalSkills = Math.min(handlerConfig.pollingIntervalSmartSkills, 60);
+        int pollingIntervalAlexa = pollingInterval(handlerConfig.pollingIntervalSmartHomeAlexa,
+                MIN_POLLING_INTERVAL_ALEXA);
+        int pollingIntervalSkills = pollingInterval(handlerConfig.pollingIntervalSmartSkills,
+                MIN_POLLING_INTERVAL_SKILLS);
 
         smartHomeDeviceStateGroupUpdateCalculator = new SmartHomeDeviceStateGroupUpdateCalculator(pollingIntervalAlexa,
                 pollingIntervalSkills);
@@ -237,7 +247,6 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
                 }
 
                 SendConversationDTO conversation = new SendConversationDTO();
-                conversation.conversationId = "amzn1.comms.messaging.id.conversationV2~31e6fe8f-8b0c-4e84-a1e4-80030a09009b";
                 conversation.clientMessageId = java.util.UUID.randomUUID().toString();
                 conversation.messageId = lastMessageId++;
                 conversation.sender = currentAccount.commsId;
@@ -349,8 +358,10 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
             refreshSmartHomeAfterCommandJob.cancel(true);
             this.refreshSmartHomeAfterCommandJob = null;
         }
-        pushConnection.close();
-        connection.logout(false);
+        synchronized (synchronizeConnection) {
+            pushConnection.close();
+            connection.close();
+        }
     }
 
     private void checkLogin() {
@@ -359,11 +370,12 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
             logger.debug("check login {}", uid.getAsString());
 
             synchronized (synchronizeConnection) {
+                if (disposing) {
+                    return;
+                }
                 try {
                     if (connection.isLoggedIn()) {
-                        if (connection.renewTokens()) {
-                            storeSession();
-                        }
+                        connection.renewTokens();
                     } else {
                         // read session data from property
                         String sessionStore = sessionStorage.get("sessionStorage");
@@ -375,7 +387,7 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
                         }
                     }
                     if (!connection.isLoggedIn()) {
-                        updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_PENDING,
+                        updateStatus(ThingStatusDetail.AUTHORIZATION_PENDING,
                                 "Please login in through servlet: http(s)://<YOUROPENHAB>:<YOURPORT>/amazonechocontrol/"
                                         + URLEncoder.encode(uid.getId(), StandardCharsets.UTF_8));
                         if (pushConnection.getState() != CLOSED) {
@@ -392,7 +404,7 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
                         }
                     }
                 } catch (ConnectionException e) {
-                    updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR, e.getMessage());
+                    updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, e.getMessage());
                 }
             }
         } catch (RuntimeException e) { // this handler can be removed later, if we know that nothing else can fail.
@@ -401,27 +413,39 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
     }
 
     public void resetConnection(boolean newDevice) {
-        pushConnection.close();
-        connection.logout(newDevice);
-        sessionStorage.put("sessionStorage", null);
+        synchronized (synchronizeConnection) {
+            pushConnection.close();
+            connection.logout(newDevice);
+            sessionStorage.put("sessionStorage", null);
 
-        updateStatus(ThingStatus.OFFLINE);
+            updateStatus(ThingStatus.OFFLINE);
+        }
     }
 
     // used to set a valid connection from the web proxy login
     public void setConnection(Connection newConnection) {
-        pushConnection.close();
-        connection = newConnection;
-        activityLifecycle.incrementAndGet();
-        storeSession();
+        synchronized (synchronizeConnection) {
+            if (disposing || newConnection.isClosed()) {
+                newConnection.close();
+                return;
+            }
+            pushConnection.close();
+            Connection replacedConnection = connection;
+            connection = newConnection;
+            if (!replacedConnection.equals(newConnection)) {
+                replacedConnection.close();
+            }
+            activityLifecycle.incrementAndGet();
+            storeSession();
 
-        // force data check
-        nextLoginCheck = 0;
-        nextDataRefresh = 0;
-        // failures of the expired session must not delay polls on the new one
-        synchronized (notificationCommit) {
-            notificationPollBackoff.reset();
-            nextRefreshNotifications = 0;
+            // force data check
+            nextLoginCheck = 0;
+            nextDataRefresh = 0;
+            // failures of the expired session must not delay polls on the new one
+            synchronized (notificationCommit) {
+                notificationPollBackoff.reset();
+                nextRefreshNotifications = 0;
+            }
         }
     }
 
@@ -682,7 +706,7 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
 
             return devices;
         } catch (ConnectionException e) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR, e.getLocalizedMessage());
+            updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, e.getLocalizedMessage());
         }
 
         return List.of();
@@ -693,7 +717,11 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
             try {
                 connection.setEnabledFlashBriefings(flashBriefingConfiguration);
             } catch (ConnectionException e) {
-                logger.warn("Set flash-briefing profile failed", e);
+                if (logger.isDebugEnabled()) {
+                    logger.debug("Failed to set flash-briefing profile: {}", e.getMessage(), e);
+                } else {
+                    logger.warn("Failed to set flash-briefing profile: {}", e.getMessage());
+                }
             }
         }
         updateFlashBriefingHandlers();
@@ -801,13 +829,9 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
                 echoHandlers.values().forEach(EchoHandler::updateMediaSessions);
                 break;
             case "PUSH_LIST_ITEM_CHANGE":
-                PushListItemChangeTO itemChange = Objects
-                        .requireNonNull(gson.fromJson(payload, PushListItemChangeTO.class));
-                List<ListItemTO> lists = connection.getNamedListItems(itemChange.listId);
-                // TODO: create channels
                 break;
             default:
-                logger.warn("Detected unknown command from activity stream: {}", pushCommand);
+                logger.debug("Ignoring unknown push command {}", command);
         }
     }
 
@@ -840,6 +864,10 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
     }
 
     /** Doubles the effective poll interval per consecutive failure, capped at the hourly data refresh. */
+    static int pollingInterval(int configuredSeconds, int minimumSeconds) {
+        return Math.max(configuredSeconds, minimumSeconds);
+    }
+
     static int failedPollTicksToSkip(int failureStreak, int pollingIntervalSeconds) {
         long doublingTicks = (1L << Math.min(failureStreak, 30)) - 1;
         long hourlyCapTicks = Math.max(0, CHECK_DATA_INTERVAL / Math.max(1, pollingIntervalSeconds) - 1);
@@ -953,6 +981,7 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
                 List<JsonSmartHomeDevice> smartHomeDevices = (networkDetails != null)
                         ? networkDetails.getLegacySmartHomeDevices()
                         : List.of();
+                connection.setSmartHomeEndpointIds(networkDetails.getEndpointIdsByEntityId());
                 Map<String, SmartHomeBaseDevice> newJsonIdSmartHomeDeviceMapping = new HashMap<>();
                 for (JsonSmartHomeDevice smartHomeDevice : smartHomeDevices) {
                     String id = smartHomeDevice.findId();
@@ -973,7 +1002,7 @@ public class AccountHandler extends BaseBridgeHandler implements PushConnection.
                 return newJsonIdSmartHomeDeviceMapping.values().stream().toList();
             }
         } catch (ConnectionException e) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR, e.getLocalizedMessage());
+            updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, e.getLocalizedMessage());
         }
 
         return List.of();

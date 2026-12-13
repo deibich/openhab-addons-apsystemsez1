@@ -189,14 +189,14 @@ public class BaseHomeConnectDirectHandler extends BaseThingHandler implements We
 
         // check thing configuration
         if (StringUtils.isBlank(configuration.address) || StringUtils.isBlank(configuration.haId)) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR, "@text/offline.config-error");
+            updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/offline.config-error");
             return;
         }
 
         // check and get appliance profile
         var profile = applianceProfileService.getProfile(configuration.haId);
         if (profile == null) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_PENDING, "@text/offline.profile-pending");
+            updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/offline.profile-pending");
             return;
         }
 
@@ -216,7 +216,7 @@ public class BaseHomeConnectDirectHandler extends BaseThingHandler implements We
                         featureMappingService.getFeatureMapping());
                 this.featureMappingService = featureMappingService;
             } catch (ParseException e) {
-                updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR,
+                updateStatus(ThingStatusDetail.CONFIGURATION_ERROR,
                         "@text/offline.profile-parse-error [\"" + e.getMessage() + "\"]");
                 scheduleReconnect();
                 return;
@@ -224,6 +224,12 @@ public class BaseHomeConnectDirectHandler extends BaseThingHandler implements We
 
             initializeAllStates();
             initializeStarted();
+
+            var previousWebSocketClientService = this.webSocketClientService;
+            if (previousWebSocketClientService != null) {
+                this.webSocketClientService = null;
+                previousWebSocketClientService.dispose();
+            }
 
             try {
                 if (profile.credentials() instanceof AesCredentials(String key, String iv)) {
@@ -241,11 +247,11 @@ public class BaseHomeConnectDirectHandler extends BaseThingHandler implements We
                         webSocketClientService.connect();
                     } catch (Error e) {
                         if (isUnsatisfiedLinkError(e) && isLinux()) {
-                            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.DISABLED,
+                            updateStatus(ThingStatusDetail.CONFIGURATION_ERROR,
                                     "@text/offline.tls-unsupported-glibc [\"" + getOSName() + "\", \"" + getOSArch()
                                             + "\", \"" + CONSCRYPT_REQUIRED_GLIBC_MIN_VERSION + "\"]");
                         } else {
-                            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.DISABLED,
+                            updateStatus(ThingStatusDetail.COMMUNICATION_ERROR,
                                     "@text/offline.tls-unsupported [\"" + getOSName() + "\", \"" + getOSArch() + "\"]");
                         }
                         logger.error("Could not initialize {}!", WebSocketTlsConscryptClientService.class.getName(), e);
@@ -259,7 +265,6 @@ public class BaseHomeConnectDirectHandler extends BaseThingHandler implements We
             }
             initializeFinished();
         });
-
     }
 
     protected void initializeStarted() {
@@ -317,7 +322,7 @@ public class BaseHomeConnectDirectHandler extends BaseThingHandler implements We
                             mapProgramKey(selectedProgram).ifPresent(programUid -> send(Action.POST, RO_ACTIVE_PROGRAM,
                                     List.of(new ProgramData(programUid, null)), null, 1));
                         } else {
-                            logger.warn(
+                            logger.info(
                                     "The '{}' control is either unavailable or in read-only mode. Cannot start program.",
                                     ACTIVE_PROGRAM_KEY);
                         }
@@ -328,6 +333,8 @@ public class BaseHomeConnectDirectHandler extends BaseThingHandler implements We
                 sendBooleanCommandIfAllowed(PAUSE_PROGRAM_KEY);
             } else if (COMMAND_RESUME.equalsIgnoreCase(command.toFullString())) {
                 sendBooleanCommandIfAllowed(RESUME_PROGRAM_KEY);
+            } else if (COMMAND_STOP.equalsIgnoreCase(command.toFullString()) && isStopProgramCommandSupported()) {
+                sendBooleanCommandIfAllowed(ABORT_PROGRAM_KEY);
             }
         } else if (CHANNEL_SELECTED_PROGRAM.equals(channelUID.getId()) && command instanceof StringType) {
             getDeviceDescriptionServiceOptional().ifPresent(deviceDescription -> {
@@ -1161,7 +1168,11 @@ public class BaseHomeConnectDirectHandler extends BaseThingHandler implements We
     }
 
     private void updateCommandDescriptions() {
-        // command channel
+        updateCommandDescription();
+        updateProgramCommandDescription();
+    }
+
+    private void updateCommandDescription() {
         getLinkedChannel(CHANNEL_COMMAND)
                 .ifPresent(channel -> getDeviceDescriptionServiceOptional().ifPresent(deviceDescriptionService -> {
                     var commands = deviceDescriptionService.getCommands(true, true);
@@ -1175,14 +1186,31 @@ public class BaseHomeConnectDirectHandler extends BaseThingHandler implements We
 
                     setCommandOptions(channel.getUID(), commandOptions);
                 }));
+    }
 
-        // program command
+    /**
+     * Whether the appliance supports aborting a running program. Aborting is only supported for appliances where it is
+     * a sensible operation. Washers for example report the abort command as available at any time, but aborting leaves
+     * the drum filled with water.
+     * <p>
+     * Handlers that override {@link #updateProgramCommandDescription()} entirely determine the offered command options
+     * on their own and use this method only to gate the command execution.
+     */
+    protected boolean isStopProgramCommandSupported() {
+        return false;
+    }
+
+    /**
+     * Updates the command options of the program command channel. Appliance handlers with a different set of supported
+     * program commands override this method.
+     */
+    protected void updateProgramCommandDescription() {
         getLinkedChannel(CHANNEL_PROGRAM_COMMAND)
                 .ifPresent(channel -> getDeviceDescriptionServiceOptional().ifPresent(deviceDescriptionService -> {
                     var commands = deviceDescriptionService.getCommands(true, true);
 
                     // collect all commands of type boolean
-                    var commandOptions = commands.stream()
+                    var commandOptions = new ArrayList<>(commands.stream()
                             .filter(command -> ContentType.BOOLEAN.equals(command.contentType()))
                             .filter(command -> Set.of(RESUME_PROGRAM_KEY, PAUSE_PROGRAM_KEY).contains(command.key()))
                             .map(command -> {
@@ -1197,11 +1225,16 @@ public class BaseHomeConnectDirectHandler extends BaseThingHandler implements We
                                     default -> throw new IllegalStateException("Unexpected value: " + command.key());
                                 };
                                 return new CommandOption(commandOptionCommand, commandOptionLabel);
-                            }).toList();
+                            }).toList());
                     if (commandOptions.isEmpty() && deviceDescriptionService.getActiveProgram(true) != null
                             && deviceDescriptionService.getSelectedProgram(true) != null) {
-                        commandOptions = List
-                                .of(new CommandOption(COMMAND_START, translationProvider.getText(I18N_START_PROGRAM)));
+                        commandOptions
+                                .add(new CommandOption(COMMAND_START, translationProvider.getText(I18N_START_PROGRAM)));
+                    }
+                    if (isStopProgramCommandSupported()
+                            && deviceDescriptionService.isCommandAvailableAndWritable(ABORT_PROGRAM_KEY)) {
+                        commandOptions
+                                .add(new CommandOption(COMMAND_STOP, translationProvider.getText(I18N_STOP_PROGRAM)));
                     }
 
                     setCommandOptions(channel.getUID(), commandOptions);
